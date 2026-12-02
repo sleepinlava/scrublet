@@ -1,0 +1,41 @@
+diff --git a/src/scanpy/preprocessing/_scrublet/__init__.py b/src/scanpy/preprocessing/_scrublet/__init__.py
+index a793f67..13dbda3 100644
+--- a/src/scanpy/preprocessing/_scrublet/__init__.py
++++ b/src/scanpy/preprocessing/_scrublet/__init__.py
+@@ -522,11 +522,9 @@ def _scrublet_call_doublets(  # noqa: PLR0913
+ 
+     # Call scrublet-specific preprocessing where specified
+ 
+-    if mean_center and normalize_variance:
+-        pipeline.zscore(scrub)
+-    elif mean_center:
+-        pipeline.mean_center(scrub)
+-    elif normalize_variance:
++    # PCA centers implicitly using the observed gene means. Keep the matrices
++    # sparse here, including when both centering and variance scaling are requested.
++    if normalize_variance:
+         pipeline.normalize_variance(scrub)
+ 
+     # Do PCA. Scrublet fits to the observed matrix and decomposes both observed
+diff --git a/src/scanpy/preprocessing/_scrublet/pipeline.py b/src/scanpy/preprocessing/_scrublet/pipeline.py
+index 78b8d0a..a4ca114 100644
+--- a/src/scanpy/preprocessing/_scrublet/pipeline.py
++++ b/src/scanpy/preprocessing/_scrublet/pipeline.py
+@@ -78,8 +78,15 @@ def pca(
+         raise RuntimeError(msg)
+     from sklearn.decomposition import PCA
+ 
+-    x_obs = self._counts_obs_norm.toarray()
+-    x_sim = self._counts_sim_norm.toarray()
++    # ARPACK supports sparse input and implicit centering. Its transform projects
++    # sparse counts before subtracting the projected observed mean, so simulated
++    # cells do not need a dense cells-by-genes intermediate either.
++    if svd_solver == "arpack":
++        x_obs = self._counts_obs_norm
++        x_sim = self._counts_sim_norm
++    else:
++        x_obs = self._counts_obs_norm.toarray()
++        x_sim = self._counts_sim_norm.toarray()
+ 
+     pca = PCA(
+         n_components=n_prin_comps,

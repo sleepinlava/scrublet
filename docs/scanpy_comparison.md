@@ -1,0 +1,95 @@
+# Scanpy 内部受控性能比较
+
+本报告取代此前“独立 Scrublet 库与 Scanpy”的速度归因。只将我们的稀疏中心化 PCA 思路适配到同一份 Scanpy，其余实现、参数、依赖、近邻后端与线程预算保持一致。独立库的 C 内核、CSR 模拟及 Annoy 并行没有进入本轮比较，不能由本报告推断其在 Scanpy 中的收益。
+
+实验完成于 2026-12-02。原始基线固定为 [Scanpy b9628ff](https://github.com/scverse/scanpy/tree/b9628ffdfc3b0cfb0eb80933dc00b4fcfce73ff6)。结果、逐次记录、配对误差与来源校验见 [scanpy_comparison_results.json](scanpy_comparison_results.json)，实际运行补丁见 [scanpy_sparse_pca.patch](scanpy_sparse_pca.patch)。
+
+## 仅修改的部分
+
+运行前、运行后均核对全部 126 个 Scanpy Python 源文件，只有以下两个运行文件不同：
+
+1. `preprocessing/_scrublet/__init__.py`：以稀疏方差缩放代替显式中心化／稠密 z-score，将中心化交给 PCA。
+2. `preprocessing/_scrublet/pipeline.py`：ARPACK PCA 直接拟合稀疏观测矩阵，并直接投影稀疏模拟矩阵；其他 solver 保留原稠密路径。
+
+原版先计算 `Z = (X - observed_mean) / observed_std`，再做 PCA。优化版保留 `X / observed_std` 的稀疏形式，由 sklearn PCA 隐式减去观测均值，再将同一拟合变换用于模拟细胞。保留样本方差、中心化、ARPACK、观测细胞拟合与模拟细胞投影的语义。使用 Scanpy 已依赖的 sklearn 稀疏 PCA，无新增编译依赖，也未改用非中心化 TruncatedSVD。
+
+## 配对协议与控制检查
+
+- 数据为原有注册表中的 J293t-dm（500 个细胞）、pbmc-1A-dm（3298）、pbmc-ch（15272）；RDS、矩阵和标签校验信息见 [datasets.json](../validation/datasets.json)。
+- 每个数据集使用 seed 0、1、2，每个种子各做两次独立进程重复。每个版本每个数据集 6 次，总共 36 次运行、18 对；这是 9 个不同的数据集／种子条件，不是 18 个生物学重复。
+- 交替 AB／BA 顺序、串行运行。使用同一 CPython 3.13.16 环境及相同数值依赖；CPU 为 AMD Ryzen 7 8845H。所有 BLAS、OpenMP、Numba 与 Scanpy 近邻任务均限制为 1。
+- 两边都调用相同的 `sc.pp.scrublet(..., rng=seed, expected_doublet_rate=0.1, sim_doublet_ratio=2, n_prin_comps=30, use_approx_neighbors=None)`，其余参数使用相同 Scanpy 默认值。
+- 过滤、HVG、模拟、总量归一化、近邻、贝叶斯评分与自动阈值均沿用 Scanpy。小型数据实际选择 sklearn KNeighborsTransformer；两组 PBMC 实际选择 PyNNDescentTransformer。
+- 每个进程用相同 count dtype 的小矩阵预热两种近邻后端；导入、磁盘加载、预热、校验和及生物学指标计算均排除在性能计时之外。完整流程计时包含创建 AnnData 与输入复制。
+- 修改阶段单独记录“方差缩放／中心化 + PCA 拟合和两类细胞投影”；PCA 子阶段还单独计时。
+- 每 5 ms 采样进程 VmRSS。峰值包含共同依赖与活跃输入，不等同于单独新增分配量；采样可能漏掉非常短暂的峰值。起始 RSS 与各阶段峰值亦保存在 JSON。
+- 所有 18 对的选中基因、细胞顺序、模拟父细胞、PCA 前观测／模拟归一化矩阵 SHA256、实际近邻后端及 PCA／近邻前后 RNG 状态均一致。实际记录的 OpenMP／BLAS 线程池也均为单线程。
+
+预期双细胞率固定为 0.1，未根据实验标签调整参数。标签仅在评分结束后用于评估。
+
+## 修改阶段的收益
+
+下表均为每个版本 6 次测量的中位数，时间单位为秒。加速倍数为原版中位数除以优化版中位数。
+
+| 数据集 | 缩放／中心化 + PCA：原版 → 优化 | 阶段加速 | 其中 PCA：原版 → 优化 |
+| --- | ---: | ---: | ---: |
+| J293t-dm | 0.211 → 0.082 | 2.58× | 0.123 → 0.076 |
+| pbmc-1A-dm | 0.844 → 0.139 | 6.08× | 0.542 → 0.132 |
+| pbmc-ch | 1.492 → 0.223 | 6.69× | 0.968 → 0.214 |
+
+这一阶段的收益包含避免稠密中心化和 z-score 中间矩阵的效果，不能把“阶段加速”表述为仅 PCA 求解器的加速。
+
+## 对完整 Scanpy 流程的影响
+
+| 数据集 | 全流程秒数：原版 → 优化 | 全流程加速 | 峰值 RSS MiB：原版 → 优化 | RSS 降幅 |
+| --- | ---: | ---: | ---: | ---: |
+| J293t-dm | 0.370 → 0.240 | 1.54× | 705.5 → 555.1 | 21.3% |
+| pbmc-1A-dm | 2.158 → 1.489 | 1.45× | 983.8 → 621.7 | 36.8% |
+| pbmc-ch | 14.099 → 12.625 | 1.12× | 1408.3 → 1078.7 | 23.4% |
+
+同一机器上的 warm 流程结果不能解释为冷启动、跨平台或所有数据规模的承诺。这里未计入 Python 包导入和首次编译成本，也未评估多线程预算。
+
+近邻搜索与评分使用相同代码及后端，其测量中位数如下：
+
+| 数据集 | 原版秒数 | 优化版秒数 |
+| --- | ---: | ---: |
+| J293t-dm | 0.019 | 0.020 |
+| pbmc-1A-dm | 1.189 | 1.203 |
+| pbmc-ch | 12.313 | 12.093 |
+
+大型数据仍主要耗时在近邻搜索，所以即使修改阶段明显提速，完整流程也只获得约 1.12 倍加速。该近邻时间差包含执行波动及上游数值微差，不能归因为近邻算法优化。
+
+## 结果一致性与生物学限制
+
+- 全部 18 对的自动分类均可评估；分类与自动阈值均完全一致。
+- 两组 PBMC：观测分数、模拟分数和邻居索引在全部种子及重复中完全一致，AUROC／AP 变化为零。
+- J293t-dm：seed 0 有 2/500 个观测分数变化，seed 1 有 1/500，seed 2 无变化；两次重复得到相同模式。观测分数最大绝对差为 0.0090144，分类没有变化。
+- J293t-dm 的邻居集合平均重合度最低为 99.99375%。被替换邻居在原版流形中的最大距离差为 1.46e-13，支持浮点舍入改变距离并列排序这一解释；并非所有分数都逐位相同。
+- 最大 AUROC 变化为 +0.000129965，最大 AP 变化为 +0.000002147；没有观察到排序指标下降。
+- 这些结果检验的是本补丁在三组已标注数据上的工程回归。它不证明所有组织、同型双细胞或其他平台的检测有效性；原有自动阈值和实验标签覆盖范围的限制仍然存在。
+
+## 测试与复现
+
+Scanpy 原有及新增 Scrublet 测试共 **34 passed**。新增测试覆盖 float32／float64、有无方差归一化、新旧 RNG 接口，并禁止 PCA 将 CSC 计数矩阵 `.toarray()`。ASV 的 setup、PCA 执行和输出维数检查通过；Ruff 与 `git diff --check` 通过。
+
+复现需要 Python 3.13，数据转换另需 Rscript 和 Matrix。以下从本项目根目录执行；为避免重复目录冲突，请使用新的临时目录：
+
+```bash
+git clone --depth 1 https://github.com/scverse/scanpy.git /tmp/scanpy-baseline
+git -C /tmp/scanpy-baseline fetch --depth 1 origin b9628ffdfc3b0cfb0eb80933dc00b4fcfce73ff6
+git -C /tmp/scanpy-baseline checkout --detach FETCH_HEAD
+cp -a /tmp/scanpy-baseline /tmp/scanpy-candidate
+git -C /tmp/scanpy-candidate apply "$PWD/docs/scanpy_sparse_pca.patch"
+
+python3.13 -m venv /tmp/scanpy-env
+SETUPTOOLS_SCM_PRETEND_VERSION=1.14.0.dev0 /tmp/scanpy-env/bin/python -m pip install \
+  -r validation/scanpy_benchmark_requirements.txt -e '/tmp/scanpy-candidate[scrublet]'
+/tmp/scanpy-env/bin/python -m validation.prepare_data --cache-dir validation_data
+/tmp/scanpy-env/bin/python -m validation.compare_scanpy \
+  --baseline /tmp/scanpy-baseline --candidate /tmp/scanpy-candidate \
+  --data-dir validation_data --output validation_results/scanpy_controlled_reproduction \
+  --seeds 0 1 2 --repeats 2
+```
+
+[基准脚本](../validation/compare_scanpy.py) 会拒绝额外的 Scanpy 运行源码差异，以及输入矩阵、基因、父细胞、RNG 或近邻后端不一致的配对。配方、源码及脚本 SHA256、完整包版本、每次耗时和全部配对差异保存在 JSON。逐细胞数组保存在本地被 Git 忽略的 `validation_results/scanpy_controlled/`，可由以上命令重新生成。
+
