@@ -13,6 +13,10 @@
 
 原版先计算 `Z = (X - observed_mean) / observed_std`，再做 PCA。优化版保留 `X / observed_std` 的稀疏形式，由 sklearn PCA 隐式减去观测均值，再将同一拟合变换用于模拟细胞。保留样本方差、中心化、ARPACK、观测细胞拟合与模拟细胞投影的语义。使用 Scanpy 已依赖的 sklearn 稀疏 PCA，无新增编译依赖，也未改用非中心化 TruncatedSVD。
 
+这里的 X 是过滤、HVG 筛选及总量归一化后的矩阵，不是原始 UMI 矩阵。每个基因的均值和标准差只由观测细胞计算，包含零值；样本方差分母为 n−1。模拟细胞使用同一组观测均值与标准差，从而共享 PCA 参考系。
+
+Z 的完整定义、隐式矩阵乘法和模拟细胞投影的推导已写入 [PR 说明草稿](scanpy_pr_body.md#background-the-standardized-matrix-z)。这里的标准化表达矩阵 Z 与评分后的 `z_scores_` 是不同的量。
+
 ## 配对协议与控制检查
 
 - 数据为原有注册表中的 J293t-dm（500 个细胞）、pbmc-1A-dm（3298）、pbmc-ch（15272）；RDS、矩阵和标签校验信息见 [datasets.json](../validation/datasets.json)。

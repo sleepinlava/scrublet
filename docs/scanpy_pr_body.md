@@ -7,6 +7,30 @@ This patch keeps variance-scaled counts sparse and delegates centering to PCA. O
 - [x] LLM or coding agent used: OpenAI Codex (GPT-6), for implementation, tests and benchmark analysis.
 - [ ] If one was used, I, a human, have reviewed, understood and tested every changed line.
 
+## Background: the standardized matrix Z
+
+Let $X_o \in \mathbb{R}^{n \times p}$ and $X_s \in \mathbb{R}^{m \times p}$ be the observed and simulated matrices after Scanpy's existing filtering, HVG selection and count normalization. Rows are cells and columns are the same selected genes.
+
+For each retained gene $j$ with positive variance, calculate the mean and sample standard deviation **from observed cells only**, including zero entries:
+
+$$
+\mu_j=\frac{1}{n}\sum_{i=1}^{n}(X_o)_{ij},
+\qquad
+\sigma_j=\sqrt{\frac{1}{n-1}\sum_{i=1}^{n}\big((X_o)_{ij}-\mu_j\big)^2}.
+$$
+
+The denominator $n-1$ matches the existing `mean_var(..., correction=1)` call. The original centered/unit-variance path explicitly constructs
+
+$$
+(Z_o)_{ij}=\frac{(X_o)_{ij}-\mu_j}{\sigma_j},
+\qquad
+(Z_s)_{ij}=\frac{(X_s)_{ij}-\mu_j}{\sigma_j}.
+$$
+
+The columns of $Z_o$ have zero mean and unit sample variance. Centering makes PCA describe variation around the observed mean; variance scaling puts genes on a common scale. This transformation does not imply a normal distribution or provide a doublet probability. Simulated cells use the **same observed** $\mu,\sigma$, so they are embedded relative to the same reference population.
+
+Explicit centering destroys count sparsity: an entry $X_{ij}=0$ becomes $-\mu_j/\sigma_j$, generally nonzero.
+
 ## Design
 
 1. In the centered pipeline, apply the existing sparse sample-variance scaling without materializing the mean-subtracted matrix.
@@ -14,7 +38,31 @@ This patch keeps variance-scaled counts sparse and delegates centering to PCA. O
 3. Fit only on observed cells and transform both groups with that fit, preserving the observed mean and scale. sklearn projects sparse simulated counts directly into the low-dimensional space.
 4. Retain the dense fallback for the other private PCA solver options. The uncentered TruncatedSVD path remains unchanged.
 
-For observed mean μ and standard deviation σ, explicit `(X - μ) / σ` followed by PCA centering and implicit centering of `X / σ` are mathematically equivalent. Floating-point reduction order can differ.
+Define $D=\operatorname{diag}(1/\sigma_j)$, the sparse scaled matrices $Y_o=X_oD,\;Y_s=X_sD$, and the column vector $a_j=\mu_j/\sigma_j$. Then
+
+$$
+Z_o=Y_o-\mathbf{1}_n a^\top,\qquad
+Z_s=Y_s-\mathbf{1}_m a^\top.
+$$
+
+Division preserves zero entries in $Y$. The mean of $Y_o$ is $a^\top$, so sklearn's existing sparse-input PCA centers it implicitly. Its ARPACK path can operate on matrix products without storing $Z_o$:
+
+$$
+Z_o v=Y_o v-\mathbf{1}_n(a^\top v),\qquad
+Z_o^\top u=Y_o^\top u-a(\mathbf{1}_n^\top u).
+$$
+
+If $V_k\in\mathbb{R}^{p\times k}$ contains the fitted principal directions, simulation projection is
+
+$$
+T_s=Z_sV_k=Y_sV_k-\mathbf{1}_m(a^\top V_k).
+$$
+
+This projects the sparse input into the small $m\times k$ output before subtracting the projected observed mean. The observed projection uses the same identity. The principal directions and embeddings remain dense; sparsity is preserved in the cells-by-genes inputs. The mathematical target is unchanged, with possible differences in floating-point reduction order.
+
+These are capabilities already provided by [sklearn PCA](https://scikit-learn.org/stable/modules/generated/sklearn.decomposition.PCA.html) and SciPy's [sparse/LinearOperator ARPACK SVD](https://docs.scipy.org/doc/scipy/reference/generated/scipy.sparse.linalg.svds.html); this patch changes the input path used to reach them. The original implementation also used ARPACK.
+
+Here $Z_o,Z_s$ denote standardized expression matrices. They are separate from Scrublet's existing `z_scores_ = (doublet_score - threshold) / doublet_error`, which is computed after neighbor scoring and is unchanged.
 
 No new public parameter, compiled extension, private sklearn helper, custom eigensolver or package dependency is introduced. This uses Scanpy's existing sklearn dependency (minimum 1.6).
 
