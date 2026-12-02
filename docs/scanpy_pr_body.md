@@ -38,6 +38,27 @@ Explicit centering destroys count sparsity: an entry $X_{ij}=0$ becomes $-\mu_j/
 3. Fit only on observed cells and transform both groups with that fit, preserving the observed mean and scale. sklearn projects sparse simulated counts directly into the low-dimensional space.
 4. Retain the dense fallback for the other private PCA solver options. The uncentered TruncatedSVD path remains unchanged.
 
+### Why the `svd_solver == "arpack"` branch enables the optimization
+
+The new branch in `pipeline.pca` is an **input-path dispatch**, not a change of solver. When `svd_solver == "arpack"`, it passes the CSC matrices directly to sklearn PCA instead of calling `.toarray()`. sklearn's ARPACK PCA path supports sparse input and implicit centering; other solver options retain the previous dense conversion. The public Scrublet centered path already explicitly selects `svd_solver="arpack"`, so it reaches this sparse path without a new API argument.
+
+Centering is a property of the **PCA estimator**, not ARPACK itself: `TruncatedSVD(algorithm="arpack")` does not center its input.
+
+### Why the preprocessing branches in `__init__.py` are simplified
+
+The original `if mean_center and normalize_variance` branch calls `zscore` (subtract the mean and divide by the standard deviation); the following `elif mean_center` branch explicitly subtracts the mean. Both materialize mean-subtracted expression matrices **before** PCA. Keeping them would destroy sparsity before the new ARPACK input path can use it.
+
+The patch moves the responsibility for centering into the subsequent PCA fit/transform. The preprocessing block therefore only needs `if normalize_variance: pipeline.normalize_variance(scrub)`. The later `if mean_center` selection between PCA and TruncatedSVD remains in place:
+
+| `mean_center` | `normalize_variance` | Old preprocessing | New preprocessing | Following reduction / effective behavior |
+| --- | --- | --- | --- | --- |
+| True | True | Explicit `(X - mu) / sigma` | Sparse `X / sigma` | PCA implicitly subtracts `mu / sigma`; same standardized target |
+| True | False | Explicit `X - mu` | Keep `X` | PCA implicitly subtracts `mu`; same centered target |
+| False | True | Sparse `X / sigma` | Same sparse `X / sigma` | Uncentered TruncatedSVD; unchanged |
+| False | False | Keep `X` | Keep `X` | Uncentered TruncatedSVD; unchanged |
+
+Thus the two removed preprocessing cases do not remove the user's centering option. They avoid explicitly materializing a transformation that PCA already applies. The changes in the two files work together: one preserves sparse input up to PCA, and the other actually uses the sparse-compatible ARPACK path.
+
 Define $D=\operatorname{diag}(1/\sigma_j)$, the sparse scaled matrices $Y_o=X_oD,\;Y_s=X_sD$, and the column vector $a_j=\mu_j/\sigma_j$. Then
 
 $$

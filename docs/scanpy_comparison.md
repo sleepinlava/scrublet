@@ -17,6 +17,10 @@
 
 Z 的完整定义、隐式矩阵乘法和模拟细胞投影的推导已写入 [PR 说明草稿](scanpy_pr_body.md#background-the-standardized-matrix-z)。这里的标准化表达矩阵 Z 与评分后的 `z_scores_` 是不同的量。
 
+加速路径明确由 `pipeline.pca` 中的 `svd_solver == "arpack"` 分支启用：向 sklearn PCA 直接传入稀疏矩阵，其他 solver 保留稠密转换。原版已经选择 ARPACK，本补丁改变的是输入计算路径。
+
+`__init__.py` 移除的是 PCA 之前的两种显式中心化预处理，后面的 `if mean_center` 仍决定使用 PCA 还是不中心化的 TruncatedSVD。PCA 负责中心化，所以预处理只需按 `normalize_variance` 决定是否做稀疏方差缩放。四种参数组合的前后行为已列在 PR 草稿中；中心化能力来自 PCA，而非 ARPACK 求解器本身。
+
 ## 配对协议与控制检查
 
 - 数据为原有注册表中的 J293t-dm（500 个细胞）、pbmc-1A-dm（3298）、pbmc-ch（15272）；RDS、矩阵和标签校验信息见 [datasets.json](../validation/datasets.json)。
